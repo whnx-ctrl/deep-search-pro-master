@@ -27,6 +27,7 @@ Deep Search Pro Backend 是 Deep Search Pro 本地工作台的后端服务。它
 | 实时事件 | WebSocket 多连接广播，事件先持久化再推送 | ✅ 已实现 |
 | 会话恢复 | LangGraph `AsyncSqliteSaver` 保存检查点 | ✅ 已实现 |
 | 文件工作台 | MySQL 元数据 + S3/MinIO 兼容对象存储 + 本地临时工作区 | ✅ 已实现 |
+| SQL 大结果快照 | 超过 4,000 字符时将结果存入对象存储，Agent 按 `result_id` 分页回查 | ✅ 已实现 |
 | Markdown 转 PDF | Python Markdown + WeasyPrint + 受限本地资源访问 | ✅ 已实现 |
 | 容器部署 | 非 root 多阶段镜像，Compose 编排前端、后端、MySQL 和对象存储 | ✅ 已实现 |
 
@@ -56,6 +57,8 @@ Vue 前端 / API 调用方
                       Tavily        MySQL（只读）      RAGFlow
 ```
 
+数据库子智能体查询经营数据时，短结果直接返回；较长的 SQL 结果由 `ToolResultService` 写入工作台 MySQL 的 `tool_results` 元数据表和现有对象存储桶的 `tool-results/{thread_id}/{result_id}.json` 对象。Agent 得到摘要、预览与 `result_id`，需要细节时调用 `read_tool_result` 按行回查。此流程不新增前端 API。
+
 ### 任务执行链路
 
 ```text
@@ -79,6 +82,7 @@ POST /api/task
 
 删除会话
   → 拒绝正在执行任务或上传文件的会话
+  → 删除该会话的 SQL 工具结果快照并软删除元数据
   → 删除该会话的对象存储文件
   → 软删除 MySQL 文件元数据
   → 删除 LangGraph 检查点和任务事件
@@ -202,9 +206,9 @@ Docker 镜像已经包含 WeasyPrint 所需的原生运行库，不需要在容�
 
 | 变量 | 说明 |
 |------|------|
-| `APP_MYSQL_HOST` / `APP_MYSQL_PORT` | 文件元数据数据库地址 |
-| `APP_MYSQL_USER` / `APP_MYSQL_PASSWORD` | 文件元数据库凭据 |
-| `APP_MYSQL_DATABASE` | 文件元数据库名 |
+| `APP_MYSQL_HOST` / `APP_MYSQL_PORT` | 工作台元数据库地址 |
+| `APP_MYSQL_USER` / `APP_MYSQL_PASSWORD` | 工作台元数据库凭据 |
+| `APP_MYSQL_DATABASE` | 工作台元数据库名，存放 `files` 和 `tool_results` |
 | `MINIO_ENDPOINT` | 后端访问对象存储的内部地址 |
 | `MINIO_PUBLIC_ENDPOINT` | 返回给浏览器的预签名下载地址 |
 | `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` | 对象存储凭据 |
@@ -214,7 +218,14 @@ Docker 镜像已经包含 WeasyPrint 所需的原生运行库，不需要在容�
 | `WORKSPACE_MAX_AGE_HOURS` | 启动时清理陈旧工作区的时间阈值 |
 | `CORS_ORIGINS` | 允许访问 API 的前端来源列表 |
 
-`MYSQL_*` 用于数据库查询子智能体，`APP_MYSQL_*` 用于工作台自身的文件元数据，两者职责不同。完整后端启动要求 `APP_MYSQL_*` 和对象存储配置可用；Docker Compose 会自动注入容器内地址。
+`MYSQL_*` 用于数据库查询子智能体，`APP_MYSQL_*` 用于工作台自身的文件及工具结果元数据，两者职责不同。后端启动时自动创建 `files` 和 `tool_results` 表，因此工作台数据库账号需要建表权限；完整后端启动还要求对象存储可用。Docker Compose 会自动注入容器内地址。
+
+### SQL 工具结果快照
+
+- 查询最多向数据库请求 101 行，用第 101 行判断是否截断；快照和 Agent 可见结果最多包含前 100 行。
+- CSV 文本不超过 4,000 字符时直接返回；超过后将 JSON 快照放入现有 `MINIO_BUCKET`，MySQL 只记录摘要、对象键、状态和过期时间。
+- 单个快照最多 2 MiB。`read_tool_result(result_id, offset, limit)` 每次最多读取 20 行，并限制返回文本长度。
+- 快照保留 7 天；过期结果在服务启动时清理，会话删除时也会清理。服务持续运行期间不会自动按时清理刚过期的快照。
 
 ---
 
@@ -279,7 +290,7 @@ ws://127.0.0.1:8000/ws/{thread_id}
 
 - 会话路径经过规范化和越界校验，Agent 不能写出当前会话工作区。
 - PDF 转换禁止网络资源，只允许受控工作区中的本地图片和受限的 Data URI。
-- 数据库子智能体只允许单条 `SELECT`，使用 SQL AST 白名单、只读事务、10 秒执行上限和最多 100 行结果。
+- 数据库子智能体只允许单条 `SELECT`，使用 SQL AST 白名单、只读事务、10 秒执行上限和最多 100 行可见结果；大结果由当前会话的 `result_id` 回查。
 - 上传流程校验文件名、扩展名、数量和实际流式大小，并使用状态机处理失败回滚。
 - API 错误统一转换为安全响应，后台任务异常会被显式消费并记录。
 - 服务进程与 Docker 容器均不依赖 Word COM；容器以非 root 用户运行。
@@ -302,6 +313,8 @@ deep-search-pro-master-be/
 │   ├── task_store.py
 │   ├── file_service.py
 │   ├── file_repository.py
+│   ├── tool_result_repository.py
+│   ├── tool_result_service.py
 │   ├── minio_storage.py
 │   ├── settings.py
 │   └── context.py
@@ -324,6 +337,7 @@ deep-search-pro-master-be/
 | 后台任务与事件存储 | `api/task_store.py` |
 | WebSocket 连接与事件上报 | `api/monitor.py` |
 | 文件生命周期编排 | `api/file_service.py` |
+| SQL 结果快照与回查 | `api/tool_result_service.py`、`api/tool_result_repository.py` |
 | 主智能体构建与流式执行 | `agent/main_agent.py` |
 | 数据库只读约束 | `tools/db_tools.py` |
 | PDF 工具入口 | `tools/pdf_tools.py` |
