@@ -38,6 +38,31 @@ class ToolResultService:
         self.repository = repository
         self.storage = storage
 
+    #查询有无缓存
+    async def find_cached_result(
+        self,
+        *,
+        thread_id: str,
+        query_hash: str,
+    ) -> str | None:
+        record = await self.repository.find_cached(
+            thread_id=thread_id,
+            query_hash=query_hash,
+        )
+        if record is None:
+            return None
+
+        return (
+            "命中当前会话中尚未过期的 SQL 结果快照，"
+            "本次没有重新查询经营数据库。\n"
+            f"{record['summary']}\n"
+            f"result_id={record['uuid']}\n"
+            "需要具体数据时调用 "
+            "read_tool_result(result_id, offset, limit)，"
+            "offset 从 0 开始，limit 最大 20。"
+        )
+
+
     async def compact_or_store(
         self,
         *,
@@ -47,6 +72,7 @@ class ToolResultService:
         columns: list[str],
         rows: list[list[Any]],
         truncated: bool,
+        query_hash: str,
     ) -> str:
         original_csv = to_csv(columns, rows)
         if len(original_csv) <= DIRECT_RETURN_CHARS:
@@ -89,6 +115,7 @@ class ToolResultService:
             summary=summary,
             result_format="sql_rows_v1",
             expires_at=expires_at,
+            query_hash=query_hash,
         )
 
         try:

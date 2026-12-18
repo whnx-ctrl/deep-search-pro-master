@@ -12,6 +12,7 @@ from sqlglot.errors import SqlglotError
 from api.settings import ROOT
 from api.monitor import monitor
 
+import hashlib
 
 import asyncio
 from datetime import date, datetime
@@ -172,7 +173,6 @@ def query_rows(query: str) -> dict:
                 connection.rollback()
 
 async def compact_sql_result(query: str, tool_name: str) -> str:
-    raw = await asyncio.to_thread(query_rows, query)
     service = get_tool_result_service()
     thread_id = get_thread_context()
     run_id = get_run_context()
@@ -180,10 +180,27 @@ async def compact_sql_result(query: str, tool_name: str) -> str:
     if service is None or not thread_id or not run_id:
         raise RuntimeError("工具结果服务缺少任务上下文")
 
+    # 第一版只匹配文本完全相同的 SQL，去掉首尾空白。
+    # 加入数据库名和工具名，避免不同数据源或工具之间误复用。
+    database = get_db_config()["database"]
+    cache_key = f"{database}\n{tool_name}\n{query.strip()}"
+    query_hash = hashlib.sha256(
+        cache_key.encode("utf-8")
+    ).hexdigest()
+    cached = await service.find_cached_result(
+        thread_id=thread_id,
+        query_hash=query_hash,
+    )
+    if cached is not None:
+        return cached
+
+    # 未命中缓存，才查询经营数据库。
+    raw = await asyncio.to_thread(query_rows, query)
     return await service.compact_or_store(
         thread_id=thread_id,
         run_id=run_id,
         tool_name=tool_name,
+        query_hash=query_hash,
         columns=raw["columns"],
         rows=raw["rows"],
         truncated=raw["truncated"],

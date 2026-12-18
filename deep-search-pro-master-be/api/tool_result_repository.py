@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS tool_results (
     thread_uuid CHAR(36) NOT NULL,
     run_uuid CHAR(36) NOT NULL,
     tool_name VARCHAR(64) NOT NULL,
+    query_hash CHAR(64) NULL,
     object_key VARCHAR(512) NOT NULL,
     summary TEXT NOT NULL,
     result_format VARCHAR(32) NOT NULL,
@@ -28,7 +29,8 @@ CREATE TABLE IF NOT EXISTS tool_results (
     UNIQUE KEY uk_tool_result_uuid (uuid),
     UNIQUE KEY uk_tool_result_object_key (object_key),
     KEY idx_tool_result_thread_id (thread_uuid, id),
-    KEY idx_tool_result_expiry (expires_at, result_status)
+    KEY idx_tool_result_expiry (expires_at, result_status),
+    KEY idx_tool_result_cache (thread_uuid, query_hash, result_status, expires_at)
 )
 ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
 """
@@ -66,6 +68,7 @@ class ToolResultRepository:
         summary: str,
         result_format: str,
         expires_at: datetime,
+        query_hash: str,
     ) -> None:
         """
         创建一条待处理的工具结果记录，初始状态 pending
@@ -82,12 +85,13 @@ class ToolResultRepository:
             await connection.execute(
                 text("""
                     INSERT INTO tool_results (
-                        uuid, thread_uuid, run_uuid, tool_name, object_key,
-                        summary, result_format, size_bytes, result_status,
-                        expires_at
+                        uuid, thread_uuid, run_uuid, tool_name, query_hash,
+                        object_key, summary, result_format, size_bytes,
+                        result_status, expires_at
                     ) VALUES (
-                        :uuid, :thread_uuid, :run_uuid, :tool_name, :object_key,
-                        :summary, :result_format, 0, 'pending', :expires_at
+                        :uuid, :thread_uuid, :run_uuid, :tool_name, :query_hash,
+                        :object_key, :summary, :result_format, 0,
+                        'pending', :expires_at
                     )
                 """),
                 {
@@ -95,6 +99,7 @@ class ToolResultRepository:
                     "thread_uuid": thread_id,
                     "run_uuid": run_id,
                     "tool_name": tool_name,
+                    "query_hash": query_hash,
                     "object_key": object_key,
                     "summary": summary,
                     "result_format": result_format,
@@ -134,6 +139,33 @@ class ToolResultRepository:
                 """),
                 {"uuid": result_id},
             )
+
+    async def find_cached(
+        self,
+        *,
+        thread_id: str,
+        query_hash: str,
+    ) -> dict[str, Any] | None:
+        async with self._engine.connect() as connection:
+            result = await connection.execute(
+                text("""
+                    SELECT uuid, summary, object_key, expires_at
+                    FROM tool_results
+                    WHERE thread_uuid = :thread_uuid
+                      AND query_hash = :query_hash
+                      AND result_status = 'ready'
+                      AND deleted_at IS NULL
+                      AND expires_at > UTC_TIMESTAMP(3)
+                    ORDER BY id DESC
+                    LIMIT 1
+                """),
+                {
+                    "thread_uuid": thread_id,
+                    "query_hash": query_hash,
+                },
+            )
+            row = result.mappings().first()
+            return dict(row) if row else None
 
     async def get_ready(
         self,
