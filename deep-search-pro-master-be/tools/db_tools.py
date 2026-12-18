@@ -100,38 +100,6 @@ def table_names(cursor):
     return {row[0] for row in cursor.fetchall()}
 
 
-def query_csv(query):
-    with connect(**get_db_config()) as connection:
-        with connection.cursor() as cursor:
-            #防止llm恶意注入，先拿到白名单
-            allowed = table_names(cursor)
-            safe = validate_query(query, allowed)
-
-            #设置当前会话的 SQL 最大执行时间：**10000 毫秒 = 10 秒
-            cursor.execute('SET SESSION MAX_EXECUTION_TIME=10000')
-
-            #开启只读事务，在这个事务里面，任何写语句（INSERT/UPDATE/DELETE）都会直接报错。
-            cursor.execute('START TRANSACTION READ ONLY')
-            cursor.execute(safe)
-            rows = cursor.fetchmany(MAX_ROWS)
-            #拿到查询结果的表头，用于生成 CSV 第一行
-            columns = [d[0] for d in cursor.description or []]
-
-            #在内存创建字符串缓冲区，不生成磁盘文件，CSV 内容全部放内存
-            stream = io.StringIO()
-            writer = csv.writer(stream)
-            writer.writerow(columns)
-            writer.writerows(rows)
-            # 把结果集剩下还没读取的数据全部读完、清空。
-            # MySQL协议坑：如果服务端还有剩余数据包没读完就关闭游标 / 回滚，会抛出数据包异常，连接可能损坏。
-            # 哪怕不需要这些数据，也要读完排空。
-            cursor.fetchall()
-            #回滚，哪怕只读也回滚，START TRANSACTION开启了事务，需要结束事务。
-            connection.rollback()
-            # 取出内存缓冲区里完整的 CSV 字符串，返回给调用方（Agent 拿到 CSV 文本）。
-            return stream.getvalue()
-
-
 def json_value(value):
     if isinstance(value, Decimal):
         return str(value)
