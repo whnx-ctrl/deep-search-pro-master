@@ -9,6 +9,7 @@ from urllib.parse import quote
 from minio import Minio
 from minio.error import S3Error
 
+from io import BytesIO
 
 class MinioStorage:
     def __init__(
@@ -26,6 +27,8 @@ class MinioStorage:
             raise ValueError("MINIO_ACCESS_KEY 和 MINIO_SECRET_KEY 不能为空")
         self.bucket = bucket
         self.download_expires_seconds = download_expires_seconds
+        #两个 MinIO 客户端凭证相同，只是 endpoint 区分内网和公网；
+        # 内网客户端给后端管理使用，公网客户端用来生成前端可访问的预签名链接。
         self._client = Minio(
             endpoint,
             access_key=access_key,
@@ -57,6 +60,7 @@ class MinioStorage:
 
     # 下载对象到本地临时目录
     async def download(self, object_key: str, path: Path) -> None:
+        #提前创建文件所在目录，parents=True 支持多级目录，exist_ok=True 避免目录已存在时报错。
         path.parent.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(
             self._client.fget_object,
@@ -64,6 +68,46 @@ class MinioStorage:
             object_key,
             str(path),
         )
+
+    # 将 json字节数据上传到 MinIO
+    async def put_json(self, object_key: str, data: bytes) -> None:
+        await asyncio.to_thread(
+            self._client.put_object,
+            self.bucket,
+            object_key,
+            BytesIO(data),
+            len(data),
+            content_type="application/json",
+        )
+
+    # MinIO读取json对象
+    async def get_json(
+        self,
+        object_key: str,
+        *,
+        max_bytes: int = 2 * 1024 * 1024,
+    ) -> bytes:
+        """
+        :param object_key: MinIO 对象键
+        :param max_bytes: 读取上限，默认 2MB
+        :return: 文件字节
+        :raises ValueError: 内容超出大小限制
+        """
+        def read_limited() -> bytes:
+            response = self._client.get_object(self.bucket, object_key)
+            try:
+                # 多读一个字节用来判断是否超限
+                data = response.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise ValueError("工具结果超过允许读取的大小")
+                return data
+            finally:
+                # 关闭流、释放底层 http 连接，避免连接泄漏
+                response.close()
+                response.release_conn()
+
+        return await asyncio.to_thread(read_limited)
+
 
     # 删除对象
     async def remove(self, object_key: str) -> None:

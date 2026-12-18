@@ -21,10 +21,13 @@ def now():
 class TaskStore:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        # 创建了一个“可重入线程锁”，用于保护多个线程同时访问或修改共享数据
+        #会话靠协程并发；但同步工具可能在线程池运行。
+        # check_same_thread=False 允许跨线程使用这条 SQLite 连接，RLock 负责让跨线程操作排队
+        # 创建了一个“可重入线程锁”，TaskStore 只有一条共享的 SQLite 连接。
+        # 谁要使用这条连接，谁就要先拿 RLock：包括主线程中运行的协程，也包括线程池里的工作线程。因此它们访问 TaskStore 数据库时会依次进行。
         self.lock = threading.RLock()
 
-        #`check_same_thread=False`允许多个线程共用这一个 db连接
+        #check_same_thread=False允许多个线程共用这一个 db连接，取消默认的“这条连接只能在创建它的线程使用”的限制。它不负责保证并发安全。
         self.db = sqlite3.connect(path, check_same_thread=False)
 
         # row_factory：查询结果默认返回元组，取数据只能用下标 row[0]
@@ -61,6 +64,7 @@ class TaskStore:
                             (run_id, thread_id, 'queued', timestamp, timestamp))
             return run_id
 
+    #前端提交任务后拿到 run_id，用 get(run_id) 查询进度
     def get(self, run_id):
         with self.lock:
             row = self.db.execute('SELECT * FROM runs WHERE run_id=?', (run_id,)).fetchone()
@@ -76,7 +80,8 @@ class TaskStore:
             # 用来告知前端：历史事件不全。
             item['truncated'] = bool(item['events'] and item['events'][0]['sequence'] > 1)
             return item
-
+    #如果提交请求超时，不确定后端是否已经接收，就用 active(thread_id) 找出正在运行的任务，避免重复提交
+    # 后端也用 active(thread_id) 防止同一个会话在执行期间上传文件或删除会话
     def active(self, thread_id):
         with self.lock:
             row = self.db.execute(

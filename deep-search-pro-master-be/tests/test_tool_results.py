@@ -1,0 +1,67 @@
+import json
+import unittest
+from unittest.mock import AsyncMock
+
+from api.tool_result_service import ToolResultService
+from tools.db_tools import validate_query
+
+
+class ToolResultServiceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.repository = AsyncMock()
+        self.storage = AsyncMock()
+        self.service = ToolResultService(
+            repository=self.repository,
+            storage=self.storage,
+        )
+
+    async def test_short_result_does_not_store(self):
+        result = await self.service.compact_or_store(
+            thread_id="thread", run_id="run", tool_name="sql",
+            columns=["value"], rows=[["hello"]], truncated=False,
+        )
+        self.assertIn("hello", result)
+        self.repository.create_pending.assert_not_awaited()
+        self.storage.put_json.assert_not_awaited()
+
+    async def test_large_result_can_be_read_in_pages(self):
+        rows = [[i, "x" * 80] for i in range(70)]
+        result = await self.service.compact_or_store(
+            thread_id="thread", run_id="run", tool_name="sql",
+            columns=["id", "value"], rows=rows, truncated=True,
+        )
+        self.assertIn("result_id=", result)
+        self.repository.create_pending.assert_awaited_once()
+        self.repository.mark_ready.assert_awaited_once()
+        object_key, data = self.storage.put_json.await_args.args
+        self.assertTrue(object_key.startswith("tool-results/thread/"))
+        self.assertEqual(json.loads(data)["rows"], rows)
+        result_id = self.repository.create_pending.await_args.kwargs["result_id"]
+        self.repository.get_ready.return_value = {"object_key": object_key}
+        self.storage.get_json.return_value = data
+        page = await self.service.read_result(
+            thread_id="thread", result_id=result_id, offset=5, limit=2,
+        )
+        self.assertIn("[5, 7)", page)
+        self.assertIn("next_offset=7", page)
+        self.repository.get_ready.assert_awaited_with(
+            result_id=result_id, thread_id="thread",
+        )
+
+    async def test_upload_failure_marks_failed(self):
+        self.storage.put_json.side_effect = RuntimeError("storage down")
+        with self.assertRaisesRegex(RuntimeError, "storage down"):
+            await self.service.compact_or_store(
+                thread_id="thread", run_id="run", tool_name="sql",
+                columns=["value"], rows=[["x" * 5000]], truncated=False,
+            )
+        self.storage.remove.assert_awaited_once()
+        self.repository.mark_failed.assert_awaited_once()
+
+
+class SqlLimitTests(unittest.TestCase):
+    def test_probe_fetches_one_extra_row(self):
+        query = validate_query("SELECT * FROM products", {"products"}, 101)
+        self.assertIn("LIMIT 101", query)
+        query = validate_query("SELECT * FROM products LIMIT 20", {"products"}, 101)
+        self.assertIn("LIMIT 20", query)

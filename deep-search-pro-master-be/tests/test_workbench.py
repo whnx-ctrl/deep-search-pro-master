@@ -23,7 +23,7 @@ class ApiTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         root = Path(self.temp.name)
         self.thread = str(uuid4())
-        async def fake_agent(query, thread_id, checkpointer):
+        async def fake_agent(query, thread_id, checkpointer, file_service):
             monitor.report_tool('受控测试工具')
             await asyncio.sleep(.15)
             if query == 'fail':

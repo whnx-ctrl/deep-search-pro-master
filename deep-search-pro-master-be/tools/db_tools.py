@@ -12,6 +12,17 @@ from sqlglot.errors import SqlglotError
 from api.settings import ROOT
 from api.monitor import monitor
 
+
+import asyncio
+from datetime import date, datetime
+from decimal import Decimal
+
+from api.context import (
+    get_run_context,
+    get_thread_context,
+    get_tool_result_service,
+)
+
 # 全局最多返回 100 行，防止大表全表扫描拖垮数据库
 MAX_ROWS = 100
 
@@ -40,7 +51,7 @@ def get_db_config():
             'use_pure': True}
 
 
-def validate_query(query, allowed_tables):
+def validate_query(query, allowed_tables, max_rows=MAX_ROWS):
     """输入原始 SQL 字符串 + 当前库真实允许的表集合，返回修改后安全的 SQL"""
     try:
         statements = parse(query, read='mysql')
@@ -78,8 +89,8 @@ def validate_query(query, allowed_tables):
     #管理最大查询范围：limit是 AST树的一个子节点，存在tree.args字典里面
     limit = tree.args.get('limit')
     count = limit.expression if limit else None
-    if not isinstance(count, exp.Literal) or not count.is_int or int(count.this) > MAX_ROWS:
-        tree = tree.limit(MAX_ROWS)
+    if not isinstance(count, exp.Literal) or not count.is_int or int(count.this) > max_rows:
+        tree = tree.limit(max_rows)
     return tree.sql(dialect='mysql')
 
 
@@ -120,6 +131,64 @@ def query_csv(query):
             return stream.getvalue()
 
 
+def json_value(value):
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def query_rows(query: str) -> dict:
+    with connect(**get_db_config()) as connection:
+        with connection.cursor() as cursor:
+            allowed = table_names(cursor)
+            safe = validate_query(query, allowed, MAX_ROWS + 1)
+
+            cursor.execute("SET SESSION MAX_EXECUTION_TIME=10000")
+            cursor.execute("START TRANSACTION READ ONLY")
+            try:
+                cursor.execute(safe)
+
+                # 多取一行，以判断是否存在第101行。
+                raw_rows = cursor.fetchmany(MAX_ROWS + 1)
+                truncated = len(raw_rows) > MAX_ROWS
+                columns = [item[0] for item in cursor.description or []]
+                rows = [
+                    [json_value(value) for value in row]
+                    for row in raw_rows[:MAX_ROWS]
+                ]
+                cursor.fetchall()
+                return {
+                    "columns": columns,
+                    "rows": rows,
+                    "truncated": truncated,
+                }
+            finally:
+                connection.rollback()
+
+async def compact_sql_result(query: str, tool_name: str) -> str:
+    raw = await asyncio.to_thread(query_rows, query)
+    service = get_tool_result_service()
+    thread_id = get_thread_context()
+    run_id = get_run_context()
+
+    if service is None or not thread_id or not run_id:
+        raise RuntimeError("工具结果服务缺少任务上下文")
+
+    return await service.compact_or_store(
+        thread_id=thread_id,
+        run_id=run_id,
+        tool_name=tool_name,
+        columns=raw["columns"],
+        rows=raw["rows"],
+        truncated=raw["truncated"],
+    )
+
 @tool
 def list_sql_tables() -> str:
     """列出当前数据库可查询的表。"""
@@ -133,28 +202,58 @@ def list_sql_tables() -> str:
 
 
 @tool
-def get_table_data(table_name: str) -> str:
-    """预览已存在数据表的前 100 行。"""
-    monitor.report_tool('数据库表数据查询工具', {'table_name': table_name})
-    if not table_name or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_' for c in table_name):
-        return '表名无效'
+async def get_table_data(table_name: str) -> str:
+    """预览已存在数据表的前 100 行；大结果返回可分页读取的引用。"""
+    monitor.report_tool("数据库表数据查询工具", {"table_name": table_name})
+    if not table_name or any(
+        char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+        for char in table_name
+    ):
+        return "表名无效"
     try:
-        return query_csv(f'SELECT * FROM `{table_name}` LIMIT 100')
-    except (Error, ValueError) as exc:
-        return f'数据库查询失败：{exc}'
-
+        return await compact_sql_result(
+            f"SELECT * FROM `{table_name}`",
+            "get_table_data",
+        )
+    except (Error, ValueError, RuntimeError) as exc:
+        return f"数据库查询失败：{exc}"
 
 @tool
-def execute_sql_query(query: str) -> str:
-    """执行单条只读 SELECT，限制最多 100 行并设置超时。"""
-    monitor.report_tool('自定义 SQL 查询', {'query': query})
+async def execute_sql_query(query: str) -> str:
+    """执行单条只读 SELECT；大结果返回可分页读取的引用。"""
+    monitor.report_tool("自定义 SQL 查询", {"query": query})
+
     try:
-        return query_csv(query)
-    except (Error, ValueError) as exc:
-        return f'数据库查询失败：{exc}'
+        return await compact_sql_result(query, "execute_sql_query")
+    except (Error, ValueError, RuntimeError) as exc:
+        return f"数据库查询失败：{exc}"
 
+@tool
+async def read_tool_result(
+    result_id: str,
+    offset: int = 0,
+    limit: int = 20,
+) -> str:
+    """按行读取之前的 SQL 结果快照；offset 从 0 开始，limit 最大 20。"""
+    monitor.report_tool(
+        "SQL结果分页读取",
+        {"result_id": result_id, "offset": offset, "limit": limit},
+    )
 
+    service = get_tool_result_service()
+    thread_id = get_thread_context()
+    if service is None or not thread_id:
+        return "读取失败：缺少当前会话上下文"
 
+    try:
+        return await service.read_result(
+            thread_id=thread_id,
+            result_id=result_id,
+            offset=offset,
+            limit=limit,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        return f"读取失败：{exc}"
 
 
 

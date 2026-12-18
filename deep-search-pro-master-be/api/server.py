@@ -35,6 +35,12 @@ from api.file_repository import FileRepository
 from api.file_service import FileService
 from api.minio_storage import MinioStorage
 
+from api.tool_result_repository import ToolResultRepository
+from api.tool_result_service import ToolResultService
+from api.context import (
+    set_tool_result_service,
+    reset_tool_result_service,
+)
 
 # 创建本模块的日志实例，名字是当前模块 api.serve
 logger = logging.getLogger(__name__)
@@ -144,6 +150,19 @@ async def lifespan(app):
         max_file_bytes=MAX_FILE_BYTES,
         extensions=EXTENSIONS,
     )
+    app.state.tool_result_repository = ToolResultRepository(
+        app.state.file_repository.engine
+    )
+    await app.state.tool_result_repository.open()
+    app.state.tool_result_service = ToolResultService(
+        repository=app.state.tool_result_repository,
+        storage=app.state.minio_storage,
+    )
+    try:
+        await app.state.tool_result_service.cleanup_expired()
+    except Exception:
+        logger.exception('Expired tool result cleanup failed')
+
     await app.state.file_service.cleanup_stale_workspaces(
         max_age_hours=WORKSPACE_MAX_AGE_HOURS,
     )
@@ -244,6 +263,9 @@ def user_error(exc):
 async def execute_task(query, thread_id, run_id):
     thread_token = set_thread_context(thread_id)
     run_token = set_run_context(run_id)
+    service_token = set_tool_result_service(
+        app.state.tool_result_service
+    )
     # run_id= 新设置进去的值  run_token= 修改前状态的快照/恢复凭证
     try:
         app.state.store.running(run_id)
@@ -257,6 +279,7 @@ async def execute_task(query, thread_id, run_id):
         logger.exception('Agent run failed: %s', run_id)
         monitor._emit('error', user_error(exc))
     finally:
+        reset_tool_result_service(service_token)
         reset_run_context(run_token)
         #恢复是恢复之前的状态，而不是直接清空
         _thread_id_ctx.reset(thread_token)
@@ -315,6 +338,8 @@ async def delete_session(thread_id: UUID):
     upload_lock = app.state.upload_locks.get(thread_id)
     if upload_lock and upload_lock.locked():
         fail(409, 'session_busy', '会话正在上传文件，暂时不能删除')
+
+    await app.state.tool_result_service.delete_thread(thread_id)
 
     # delete_session_files:找到会话全部文件→ 标记 deleting→ 删除 MinIO 对象→ 软删除 MySQL 元数据→ 清理本地临时目录
     await app.state.file_service.delete_session_files(thread_uuid=thread_id)

@@ -15,7 +15,7 @@ server.UPLOAD = root / 'updated'
 server.CHECKPOINTS = server.DATA / 'checkpoints.sqlite3'
 
 
-async def fake_agent(query, thread_id, checkpointer):
+async def fake_agent(query, thread_id, checkpointer, file_service):
     monitor.report_session_dir('')
     monitor.report_assistant('受控测试助手')
     monitor.report_tool('测试文件生成')

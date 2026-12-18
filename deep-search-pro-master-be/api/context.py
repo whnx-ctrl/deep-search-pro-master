@@ -24,6 +24,26 @@ from typing import Optional
 # =================================================================================================
 
 
+# 上下文工具返回结果变量：存放当前链路的 ToolResultService 实例
+# 作用：记录未存储在上下文中的工具返回的大结果，防止上下文过长，便于反复查询，节约上下文
+_tool_result_service_ctx: ContextVar[Optional[object]] = ContextVar(
+    "tool_result_service",
+    default=None,
+)
+
+# 设置当前协程上下文的 tool_result_service，返回 token 用于后续 reset
+def set_tool_result_service(service: object):
+    return _tool_result_service_ctx.set(service)
+
+# 获取当前协程上下文里的 tool_result_service
+def get_tool_result_service():
+    return _tool_result_service_ctx.get()
+
+# 根据 token 重置上下文，清理当前协程的服务引用，防止上下文污染
+def reset_tool_result_service(token):
+    _tool_result_service_ctx.reset(token)
+
+
 # 定义 ContextVar 上下文变量
 # -------------------------------------------------------------------------
 # 这里的变量名只是一个标识符 (Identifier)，真正的值是存储在当前的 Context 环境中的。

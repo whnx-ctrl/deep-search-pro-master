@@ -16,6 +16,7 @@ def log_task_exception(task: asyncio.Task) -> None:
     except asyncio.CancelledError:
         #任务主动取消不算错误，直接return
         return
+    #回调时机已经脱离异常抛出现场，exc_info=True拿不到任务里的异常栈；必须手动从 task 取出异常三要素，打包传给exc_info。
     if exception is not None:
         logger.error(
             "WebSocket 后台推送失败",
@@ -102,6 +103,7 @@ class ToolMonitor:
 
             #通知事件循环 loop：这里有一个 dispatch 回调需要执行，请安排一下，从别的线程，安全往主线程的 asyncio 事件循环里丢任务
             try:
+                #call_soon_threadsafe是跨线程安全接口：把 dispatch函数安全投递到主线程的事件循环排队执行。
                 self.manager.loop.call_soon_threadsafe(dispatch)
             except RuntimeError:
                 logger.info("事件循环已关闭，忽略本次 WebSocket 推送")

@@ -48,6 +48,11 @@ class FileRepository:
             pool_recycle=1800,  # 连接最长存活 30 分钟
         )
 
+    # 此处供新的储存tool返回大结果的repository复用同一个连接池
+    @property
+    def engine(self) -> AsyncEngine:
+        return self._engine
+
     async def open(self) -> None:
         async with self._engine.begin() as connection:
             await connection.execute(text("SELECT 1"))
@@ -78,6 +83,10 @@ class FileRepository:
         content_type: str,
         file_source: str,
     ) -> None:
+       #tatement：写好的 SQL 模板，里面有 :uuid、:thread_uuid这类命名占位符；
+       #第二个参数就是字典，给占位符赋值，SQLAlchemy 会安全替换，不会直接拼接字符串（防注入）；
+       #async with self._engine.begin()：开启数据库事务，成功自动 commit，报错自动回滚；
+       #await connection.execute：异步执行这条插入 SQL。
         statement = text(
             """
             INSERT INTO files (

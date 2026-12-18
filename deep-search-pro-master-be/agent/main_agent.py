@@ -80,6 +80,8 @@ async def run_deep_agent(task_query, session_id, checkpointer, file_service):
             config={'configurable': {'thread_id': session_id}}, stream_mode='updates',
         ):
             for node_name, state in chunk.items():
+                #node_name → "model"
+                #state→ {"messages": [...]}
                 if node_name != 'model' or not isinstance(state, dict):
                     continue
                 messages = state.get('messages', [])
@@ -103,7 +105,6 @@ async def run_deep_agent(task_query, session_id, checkpointer, file_service):
             # 与执行前清单比较，只发布新增或被修改的文件。
             input_manifest=input_manifest,
         )
-
         return result
     finally:
         reset_session_context(session_token, thread_token)

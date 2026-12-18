@@ -64,6 +64,9 @@ sub_agents:
       流程：list_sql_tables → 必要时 get_table_data → execute_sql_query。
       联表示例：sales_records.product_id = products.product_id；inventory.product_id = products.product_id。
       「近 30 天」等用 sales_records.sold_at 过滤；禁止 DELETE/UPDATE/DROP。
+      SQL 查询工具在结果较大时会返回摘要、少量预览和 result_id。
+      如果问题需要具体行的数据，调用 read_tool_result，传入 result_id、
+      offset 和 limit 分页读取。不要把预览当成完整结果，也不要编造未读取的行。
   ragflow:
     name: "RAGFlow助手"
     description: |
